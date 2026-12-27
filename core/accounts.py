@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeAlias, cast
+from urllib.parse import unquote
 
 
 LoginState: TypeAlias = Literal[
@@ -179,6 +180,98 @@ def _parse_cookie_text(value: str) -> dict[str, str]:
     return _normalise_cookies(pairs)
 
 
+def is_sessdata_expired(sessdata: str | None, *, now: float | None = None) -> bool:
+    """Return True if a Bilibili SESSDATA cookie is empty or past its embedded expiry.
+
+    Bilibili SESSDATA values commonly follow ``<uid>,<unix_expiry>,<sig>``
+    (possibly URL-encoded with ``%2C``). Values without a parseable timestamp
+    are treated as non-expired until rejected by the API.
+    """
+    raw = str(sessdata or "").strip()
+    if not raw:
+        return True
+    decoded = unquote(raw)
+    parts = decoded.split(",")
+    if len(parts) >= 2 and parts[1].isdigit():
+        expires_at = int(parts[1])
+        if expires_at > 1_000_000_000:
+            current = time.time() if now is None else float(now)
+            return current >= expires_at
+    return False
+
+
+def load_shared_bilibili_cookies(
+    data_root: Path | str | None,
+    *,
+    now: float | None = None,
+) -> dict[str, str]:
+    """Load non-expired Bilibili cookies from legacy listen_music or astrbot_plugin_bilibili.
+
+    Search order:
+    1. ``<data_root>/plugin_data/astrbot_plugin_listen_music/accounts.json`` (legacy rename fallback)
+    2. ``<data_root>/config/astrbot_plugin_bilibili_config.json``
+    3. ``<data_root>/plugin_data/astrbot_plugin_bilibili/astrbot_plugin_bilibili.json``
+    """
+    if not data_root:
+        return {}
+    root = Path(data_root)
+
+    legacy_accounts = (
+        root / "plugin_data" / "astrbot_plugin_listen_music" / "accounts.json"
+    )
+    if legacy_accounts.is_file():
+        try:
+            record = _decode_credentials(legacy_accounts.read_bytes())
+        except (OSError, CredentialStoreError):
+            record = None
+        if record is not None:
+            sessdata = str(record.cookies.get("SESSDATA") or "").strip()
+            if sessdata and not is_sessdata_expired(sessdata, now=now):
+                return dict(record.cookies)
+
+    bili_cfg_path = root / "config" / "astrbot_plugin_bilibili_config.json"
+    if bili_cfg_path.is_file():
+        try:
+            payload = json.loads(bili_cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, Mapping):
+            sessdata = str(payload.get("sessdata") or "").strip()
+            if sessdata and not is_sessdata_expired(sessdata, now=now):
+                cookies = _normalise_cookies({"SESSDATA": sessdata})
+                if cookies:
+                    return cookies
+
+    bili_data_path = (
+        root
+        / "plugin_data"
+        / "astrbot_plugin_bilibili"
+        / "astrbot_plugin_bilibili.json"
+    )
+    if bili_data_path.is_file():
+        try:
+            payload = json.loads(bili_data_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, Mapping):
+            cred = payload.get("credential")
+            if isinstance(cred, Mapping):
+                candidate = {
+                    "SESSDATA": str(cred.get("sessdata") or "").strip(),
+                    "bili_jct": str(cred.get("bili_jct") or "").strip(),
+                    "DedeUserID": str(cred.get("dedeuserid") or "").strip(),
+                    "buvid3": str(cred.get("buvid3") or "").strip(),
+                    "buvid4": str(cred.get("buvid4") or "").strip(),
+                }
+                if candidate["SESSDATA"] and not is_sessdata_expired(
+                    candidate["SESSDATA"], now=now
+                ):
+                    cookies = _normalise_cookies(candidate)
+                    if cookies:
+                        return cookies
+    return {}
+
+
 def _encode_credentials(record: AccountCredentials | None) -> bytes:
     payload: dict[str, object] = {"version": 1}
     if record is not None:
@@ -246,7 +339,8 @@ class CredentialStore:
                 prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
             )
             temporary_path = Path(temporary_name)
-            os.fchmod(file_descriptor, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(file_descriptor, 0o600)
             with os.fdopen(file_descriptor, "wb") as file:
                 file_descriptor = None
                 file.write(payload)
@@ -254,7 +348,8 @@ class CredentialStore:
                 os.fsync(file.fileno())
             os.replace(temporary_path, self.path)
             temporary_path = None
-            os.chmod(self.path, 0o600)
+            if os.name != "nt":
+                os.chmod(self.path, 0o600)
         except OSError as exc:
             raise CredentialStoreError("账号凭证文件无法保存") from exc
         finally:
