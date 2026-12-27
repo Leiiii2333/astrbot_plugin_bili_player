@@ -2,7 +2,7 @@
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 import io
@@ -39,6 +39,8 @@ from .core.accounts import (
     LoginSessionNotFound,
     QrLoginPoll,
     QrLoginStart,
+    is_sessdata_expired,
+    load_shared_bilibili_cookies,
 )
 from .core.bilibili import (
     BilibiliClient,
@@ -419,12 +421,16 @@ class ListenMusicPlugin(Star):
         self._selection_waits: dict[str, _SelectionWait] = {}
         self._llm_searches: dict[str, _LlmSearch] = {}
         self._selection_lock = asyncio.Lock()
+        self._data_root: Path | None = None
+        self._shared_cookie_logged = False
         self._initialized = False
 
     async def initialize(self) -> None:
         if self._initialized:
             return
-        data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+        data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
+        self._data_root = data_dir.parent.parent
+        self._shared_cookie_logged = False
         connector = aiohttp.TCPConnector(limit=16, limit_per_host=8, ttl_dns_cache=300)
         http = aiohttp.ClientSession(
             connector=connector,
@@ -441,9 +447,10 @@ class ListenMusicPlugin(Star):
                 ),
             )
             await accounts.restore_credentials()
+            self._accounts = accounts
             bilibili = BilibiliClient(
                 http,
-                credentials_getter=accounts.cookies,
+                credentials_getter=self._effective_bilibili_cookies,
             )
             media = MediaStore(http, data_dir / "media")
             await media.reclaim_stale()
@@ -1400,10 +1407,32 @@ class ListenMusicPlugin(Star):
         if searches is not None:
             searches.pop(session_id, None)
 
+    def _effective_bilibili_cookies(self) -> dict[str, str]:
+        """Use bili-player's own SESSDATA when valid; otherwise fall back to legacy listen_music or bilibili plugin."""
+        own = self._accounts.cookies() if self._accounts is not None else {}
+        own_sessdata = str(own.get("SESSDATA") or "").strip() if own else ""
+        if own_sessdata and not is_sessdata_expired(own_sessdata):
+            self._shared_cookie_logged = False
+            return own
+
+        shared = load_shared_bilibili_cookies(self._data_root)
+        if shared:
+            if not self._shared_cookie_logged:
+                self._shared_cookie_logged = True
+                logger.info(
+                    "bili-player: own SESSDATA absent or expired; falling back to shared/legacy Bilibili credentials"
+                )
+            return shared
+        return own
+
     def _dashboard_owner(self) -> str | None:
         config = self.context.get_config()
-        dashboard = config.get("dashboard", {}) if hasattr(config, "get") else {}
-        owner = dashboard.get("username") if isinstance(dashboard, dict) else None
+        dashboard = (
+            config.get("dashboard", {})
+            if isinstance(config, Mapping) or hasattr(config, "get")
+            else {}
+        )
+        owner = dashboard.get("username") if isinstance(dashboard, Mapping) else None
         username = request.username
         if isinstance(owner, str) and owner.strip() and username == owner:
             return owner
